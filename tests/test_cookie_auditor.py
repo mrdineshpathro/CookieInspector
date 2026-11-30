@@ -81,6 +81,144 @@ class TestParseSetCookie(unittest.TestCase):
         self.assertIn("HttpOnly", joined)
         self.assertIn("SameSite", joined)
 
+    def test_score_and_grade_perfect_cookie(self):
+        ck = parse("s=1; Secure; HttpOnly; SameSite=Strict")
+        self.assertEqual(ck["score"], 100)
+        self.assertEqual(ck["grade"], "A")
+
+    def test_score_drops_for_bare_cookie(self):
+        ck = parse("x=1")
+        self.assertEqual(ck["score"], 25)  # 100 - 30 - 25 - 20
+        self.assertEqual(ck["grade"], "F")
+
+    def test_none_without_secure_lowers_score(self):
+        ck = parse("x=1; SameSite=None")
+        # -30 (Secure) -25 (HttpOnly) -10 (None w/o Secure) = 35
+        self.assertEqual(ck["score"], 35)
+
+    def test_partitioned_requires_secure(self):
+        ck = parse("x=1; Partitioned")
+        self.assertTrue(ck["partitioned"])
+        self.assertTrue(any("Partitioned" in w for w in ck["warnings"]))
+
+    def test_host_prefix_violations(self):
+        ck = parse("__Host-id=1; Path=/admin")
+        self.assertEqual(ck["prefix"], "__Host-")
+        self.assertTrue(any("Path=/" in w for w in ck["warnings"]))
+        self.assertTrue(any("Secure" in w for w in ck["warnings"]))
+
+    def test_host_prefix_valid_cookie(self):
+        ck = parse("__Host-id=1; Secure; Path=/")
+        self.assertEqual(ck["prefix"], "__Host-")
+        self.assertFalse(any("__Host-" in w for w in ck["warnings"]))
+
+    def test_host_prefix_forbids_domain(self):
+        ck = parse("__Host-id=1; Secure; Path=/; Domain=example.com")
+        self.assertTrue(any("Domain" in w for w in ck["warnings"]))
+
+    def test_secure_prefix_requires_secure(self):
+        ck = parse("__Secure-tok=1; Path=/")
+        self.assertEqual(ck["prefix"], "__Secure-")
+        self.assertTrue(any("__Secure-" in w for w in ck["warnings"]))
+
+    def test_extended_attributes_parsed(self):
+        ck = parse("s=1; Secure; HttpOnly; SameSite=Lax; Path=/app; Domain=example.com; Max-Age=3600")
+        self.assertEqual(ck["path"], "/app")
+        self.assertEqual(ck["domain"], "example.com")
+        self.assertFalse(ck["host_only"])
+        self.assertEqual(ck["max_age"], 3600)
+        self.assertFalse(ck["session_cookie"])
+
+    def test_session_cookie_detection(self):
+        ck = parse("s=1; Secure; HttpOnly; SameSite=Lax")
+        self.assertTrue(ck["session_cookie"])
+
+
+class TestAggregateSummary(unittest.TestCase):
+    def _result(self, score_cookies, issues, warnings):
+        return {
+            "summary": {
+                "total_cookies": len(score_cookies),
+                "cookies_with_issues": issues,
+                "cookies_clean": len(score_cookies) - issues,
+                "warnings": warnings,
+                "average_score": None,
+                "overall_grade": None,
+            },
+            "cookies": score_cookies,
+        }
+
+    def test_aggregate_counts(self):
+        ck = {"score": 95}
+        results = [self._result([ck, ck], 1, 0), {"target": "u", "error": "boom"}]
+        agg = ca.aggregate_summary(results)
+        self.assertEqual(agg["urls_audited"], 1)
+        self.assertEqual(agg["urls_failed"], 1)
+        self.assertEqual(agg["total_cookies"], 2)
+        self.assertEqual(agg["average_score"], 95)
+        self.assertEqual(agg["overall_grade"], "A")
+
+    def test_has_findings(self):
+        clean = {"summary": {"cookies_with_issues": 0, "warnings": 0}}
+        dirty = {"summary": {"cookies_with_issues": 1, "warnings": 0}}
+        self.assertFalse(ca.has_findings([clean]))
+        self.assertTrue(ca.has_findings([clean, dirty]))
+        self.assertFalse(ca.has_findings([{"target": "x", "error": "boom"}]))
+
+
+class TestRenderers(unittest.TestCase):
+    def _sample_results(self):
+        cookie = ca.parse_set_cookie(
+            "s=supersecretvalue; Path=/; Secure; HttpOnly; SameSite=Lax",
+            "https://example.com/", 200)
+        return [{
+            "target": "https://example.com/",
+            "final_url": "https://example.com/",
+            "http_status": 200,
+            "redirects": [],
+            "security_headers": [],
+            "cookies": [cookie],
+            "summary": {"total_cookies": 1, "cookies_with_issues": 0,
+                        "cookies_clean": 1, "warnings": 0,
+                        "average_score": 97, "overall_grade": "A"},
+        }]
+
+    def test_csv_never_contains_cookie_value(self):
+        out = ca.render_csv(self._sample_results())
+        self.assertNotIn("supersecretvalue", out)
+        self.assertIn("cookie_name", out)
+
+    def test_html_never_contains_cookie_value(self):
+        out = ca.render_html(self._sample_results())
+        self.assertNotIn("supersecretvalue", out)
+        self.assertIn("Cookie Security Auditor", out)
+
+    def test_html_escapes_injected_markup(self):
+        results = self._sample_results()
+        results[0]["cookies"][0]["name"] = "<script>alert(1)</script>"
+        out = ca.render_html(results)
+        self.assertNotIn("<script>alert(1)</script>", out)
+        self.assertIn("&lt;script&gt;", out)
+
+
+class TestReadUrlFile(unittest.TestCase):
+    def test_comments_and_blanks_skipped(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
+            handle.write("# comment\n\nhttps://one.example/\n   \nhttps://two.example/\n")
+            path = handle.name
+        try:
+            urls, err = ca.read_url_file(path)
+            self.assertIsNone(err)
+            self.assertEqual(urls, ["https://one.example/", "https://two.example/"])
+        finally:
+            os.unlink(path)
+
+    def test_missing_file(self):
+        urls, err = ca.read_url_file("/nonexistent/definitely-missing.txt")
+        self.assertIsNone(urls)
+        self.assertTrue(err)
+
 
 class TestNormalizeTarget(unittest.TestCase):
     def test_https_url_passes(self):
