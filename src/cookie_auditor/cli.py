@@ -379,7 +379,12 @@ def _effective_config_view(runtime: Dict[str, Any], audit_opts: Dict[str, Any],
 
 
 def _is_ci(args: argparse.Namespace) -> bool:
+    """Non-interactive contract: --ci was passed, or we are inside GitHub Actions."""
     return bool(getattr(args, "ci", False)) or os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def _github_actions() -> bool:
+    return os.environ.get("GITHUB_ACTIONS") == "true"
 
 
 def _gh_annotate(level: str, message: str, file: str = "", line: int = 0) -> None:
@@ -424,8 +429,10 @@ def _fail_levels(args: argparse.Namespace, runtime: Dict[str, Any]) -> Optional[
         return levels_at_or_above(args.fail_on_level)
     if getattr(args, "fail_on_findings", False):
         return tuple(runtime.get("fail_levels") or ("high", "medium", "low"))
-    if _is_ci(args):
+    if getattr(args, "ci", False):
         return ("high", "medium", "low")
+    # Merely running inside GitHub Actions must NOT arm the findings gate —
+    # only an explicit --ci/--fail-on-level/--fail-on-findings may do that.
     return None
 
 

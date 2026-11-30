@@ -11,7 +11,7 @@ permissions:
 jobs:
   unit-tests:
     name: unit tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04  # ubuntu-latest (26.04) removed Python 3.8/3.9 from the setup-python manifest
     strategy:
       fail-fast: false
       matrix:
@@ -37,7 +37,7 @@ jobs:
 
   lint:
     name: lint (ruff)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04  # ubuntu-latest (26.04) removed Python 3.8/3.9 from the setup-python manifest
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python

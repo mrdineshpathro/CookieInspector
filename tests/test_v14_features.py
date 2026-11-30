@@ -306,6 +306,21 @@ class CliV14Test(unittest.TestCase):
             json.dump(policy, handle)
         return handle.name
 
+    def test_ambient_github_actions_does_not_arm_the_gate(self):
+        # Merely running under GitHub Actions (GITHUB_ACTIONS=true) must NOT
+        # turn a plain invocation into a failing build — only --ci/--fail-on-level
+        # /--fail-on-findings may arm the findings gate.
+        old = os.environ.get("GITHUB_ACTIONS")
+        os.environ["GITHUB_ACTIONS"] = "true"
+        try:
+            code, _, _ = self.run_cli(["--quiet", self.weak])
+            self.assertEqual(code, 0)
+        finally:
+            if old is None:
+                del os.environ["GITHUB_ACTIONS"]
+            else:
+                os.environ["GITHUB_ACTIONS"] = old
+
     def test_ci_fails_on_weak_and_passes_on_good(self):
         code, _, _ = self.run_cli(["--ci", self.weak])
         self.assertEqual(code, 3)
