@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cookie-security-auditor"
+dynamic = ["version"]
+description = "Kali-friendly CLI that audits the Set-Cookie headers of URLs you are authorized to test — Secure, HttpOnly, SameSite, Domain, Path, Expires/Max-Age, prefixes — with scored, explained findings, profiles, baseline comparison and optional headless-browser mode."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [
+    { name = "mrdineshpathro" },
+]
+keywords = ["cookies", "security", "set-cookie", "audit", "httponly", "secure", "samesite", "kali", "pentest"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
+
+# Runtime is stdlib-only. Playwright is an optional extra for --browser-mode.
+dependencies = []
+
+[project.optional-dependencies]
+browser = ["playwright>=1.30"]
+dev = ["pytest>=7.0", "ruff>=0.1"]
+
+[project.urls]
+Homepage = "https://github.com/mrdineshpathro/CookieInspector"
+Source = "https://github.com/mrdineshpathro/CookieInspector"
+Issues = "https://github.com/mrdineshpathro/CookieInspector/issues"
+
+[project.scripts]
+cookie-auditor = "cookie_auditor.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "cookie_auditor.meta.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "C4"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
