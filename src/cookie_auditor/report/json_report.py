@@ -54,6 +54,10 @@ def build_json_report(result: Dict[str, Any],
     }
     if result.get("note"):
         report["note"] = redact(str(result["note"]))
+    if result.get("body_note"):
+        report["body_note"] = redact(str(result["body_note"]))
+    if result.get("policy") is not None:
+        report["policy"] = result["policy"]
     if comparison is not None:
         report["comparison"] = comparison
     if result.get("browser") is not None:

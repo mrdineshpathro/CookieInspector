@@ -56,6 +56,31 @@ def render_text(results: List[Dict[str, Any]], use_color: bool = False,
 
         if result.get("note"):
             emit(c("yellow", "Note        : {}".format(redact(str(result["note"])))))
+        if result.get("body_note"):
+            emit(c("grey", "Note        : {}".format(redact(str(result["body_note"])))))
+
+        policy = result.get("policy")
+        if policy:
+            emit()
+            emit(c("bold", "Policy-as-code") + c("grey", "  ({})".format(redact(str(policy.get("source", ""))))))
+            psum = policy.get("summary", {})
+            emit("    Violations: {} across {} cookie(s)   suppressed: {}   expired exceptions: {}".format(
+                psum.get("total_violations", 0), psum.get("cookies_with_violations", 0),
+                psum.get("suppressed", 0), psum.get("expired_exceptions", 0)))
+            for v in policy.get("violations", []):
+                level = v.get("severity", "high")
+                badge = c(_LEVEL_COLOR.get(level, "grey"), "[{}]".format(level.upper()))
+                emit("      ! {} [{}] {} — {} (expected {}, got {})".format(
+                    badge, redact(str(v.get("rule", ""))), redact(str(v.get("cookie", ""))),
+                    redact(str(v.get("requirement", ""))), redact(str(v.get("expected", ""))), redact(str(v.get("actual", "")))))
+            for s in policy.get("suppressed", []):
+                emit(c("grey", "      ~ [{}] {} — suppressed until {} ({})".format(
+                    redact(str(s.get("rule", ""))), redact(str(s.get("cookie", ""))),
+                    s.get("expires", "?"), redact(str(s.get("reason", ""))))))
+            for e in policy.get("expired_exceptions", []):
+                emit(c("yellow", "      ! [{}] {} — exception EXPIRED on {} ({}) — re-review required".format(
+                    redact(str(e.get("rule", ""))), redact(str(e.get("cookie", ""))),
+                    e.get("expires", "?"), redact(str(e.get("reason", ""))))))
 
         headers = result.get("security_headers") or []
         if headers:
@@ -115,10 +140,15 @@ def render_text(results: List[Dict[str, Any]], use_color: bool = False,
 
         s = result.get("summary") or {}
         emit(c("grey", "─" * 60))
+        policy_note = ""
+        if result.get("policy"):
+            policy_note = "  Policy: {} violation(s), {} suppressed.".format(
+                result["policy"].get("summary", {}).get("total_violations", 0),
+                result["policy"].get("summary", {}).get("suppressed", 0))
         emit(c("bold", "Summary:") + " {} cookie(s) audited, {} clean, {} with issues, {} definite warning(s). "
-               "Overall score: {}/100 (grade {}).".format(
+               "Overall score: {}/100 (grade {}).{}".format(
                    s.get("total_cookies"), s.get("cookies_clean"), s.get("cookies_with_issues"),
-                   s.get("warnings"), s.get("average_score"), s.get("overall_grade")))
+                   s.get("warnings"), s.get("average_score"), s.get("overall_grade"), policy_note))
 
     def render_cookie(i: int, ck: Dict[str, Any], result: Dict[str, Any]) -> None:
         emit(c("grey", "─" * 60))
@@ -187,7 +217,8 @@ def render_text(results: List[Dict[str, Any]], use_color: bool = False,
             for f in items:
                 level = f.get("level", "informational")
                 badge = c(_LEVEL_COLOR.get(level, "grey"), "[{}]".format(level.upper()))
-                emit("      {} {} {}".format(c(color, mark), badge, f.get("title")))
+                bd = c("grey", "  (browser-dependent: varies by browser/version)") if f.get("browser_dependent") else ""
+                emit("      {} {} {}{}".format(c(color, mark), badge, f.get("title"), bd))
                 emit("          Why: {}".format(f.get("detail")))
                 emit("          Fix: {}".format(f.get("fix")))
                 if f.get("reference"):

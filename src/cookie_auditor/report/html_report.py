@@ -123,9 +123,11 @@ def _findings_html(ck: Dict[str, Any]) -> str:
         level = f.get("level", "informational")
         ref = f.get("reference")
         ref_html = ' <a class="doclink" href="{}" rel="noopener noreferrer">Docs ↗</a>'.format(_esc(ref)) if ref else ""
-        return ('<li>{badge} <strong>{title}</strong> <span class="why">(-{points} pts)</span><br>'
+        bd_note = ' <span class="bd-note">browser-dependent</span>' if f.get("browser_dependent") else ""
+        return ('<li>{badge} <strong>{title}</strong>{bd} <span class="why">(-{points} pts)</span><br>'
                 '<span class="why"><strong>Why:</strong> {detail}</span><br>'
                 '<span class="fix"><strong>Fix:</strong> {fix}</span>{ref}</li>').format(
+            bd=bd_note,
             badge=_level_badge(level), title=_esc(f.get("title", "")),
             points=_esc(f.get("points", 0)), detail=_esc(f.get("detail", "")),
             fix=_esc(f.get("fix", "")), ref=ref_html)
@@ -226,9 +228,50 @@ def _http_status_html(result: Dict[str, Any]) -> str:
     note = ""
     if result.get("note"):
         note = '<p class="warn-text">Note: {}</p>'.format(_esc(redact(str(result["note"]))))
+    if result.get("body_note"):
+        note += '<p class="muted">{}</p>'.format(_esc(redact(str(result["body_note"]))))
     return ('<p class="meta-line">Final URL: <code>{}</code> — HTTP status <strong>{}</strong></p>{}').format(
         _esc(redact(result.get("final_url", result["target"]))),
         _esc(result.get("http_status")), note)
+
+
+def _policy_html(result: Dict[str, Any]) -> str:
+    policy = result.get("policy")
+    if not policy:
+        return ""
+    summary = policy.get("summary", {})
+    parts = ['<div class="panel policy"><h3>Policy-as-code '
+             '<span class="muted">({})</span></h3>'.format(_esc(redact(str(policy.get("source", ""))))),
+             '<p><strong>{}</strong> violation(s) across {} cookie(s) · <strong>{}</strong> suppressed by '
+             'documented exceptions · <strong>{}</strong> expired exception(s)</p>'.format(
+                 _esc(summary.get("total_violations", 0)),
+                 _esc(summary.get("cookies_with_violations", 0)),
+                 _esc(summary.get("suppressed", 0)),
+                 _esc(summary.get("expired_exceptions", 0)))]
+    violations = policy.get("violations", [])
+    if violations:
+        rows = []
+        for v in violations:
+            rows.append("<tr><td>{}</td><td>{}</td><td>{}</td><td>{} → {}</td><td>{}</td></tr>".format(
+                _esc(v.get("rule", "")), _esc(v.get("cookie", "")), _esc(v.get("requirement", "")),
+                _esc(v.get("actual", "")), _esc(v.get("expected", "")), _esc(str(v.get("severity", "")).upper())))
+        parts.append('<table class="headers"><tr><th>Rule</th><th>Cookie</th><th>Requirement</th>'
+                     '<th>Actual → Expected</th><th>Severity</th></tr>{}</table>'.format("".join(rows)))
+    suppressed = policy.get("suppressed", [])
+    if suppressed:
+        items = "".join('<li>{} — {} <span class="muted">(until {}: {})</span></li>'.format(
+            _esc(s.get("cookie", "")), _esc(s.get("rule", "")),
+            _esc(s.get("expires", "")), _esc(s.get("reason", ""))) for s in suppressed)
+        parts.append('<h4>Suppressed by documented exceptions</h4><ul class="notes">{}</ul>'.format(items))
+    expired = policy.get("expired_exceptions", [])
+    if expired:
+        items = "".join('<li>{} — {} <span class="muted">(EXPIRED {}: {})</span></li>'.format(
+            _esc(e.get("cookie", "")), _esc(e.get("rule", "")),
+            _esc(e.get("expires", "")), _esc(e.get("reason", ""))) for e in expired)
+        parts.append('<h4 class="warn-text">Expired exceptions — re-review required</h4>'
+                     '<ul class="notes">{}</ul>'.format(items))
+    parts.append("</div>")
+    return "".join(parts)
 
 
 def _comparison_html(comparison: Dict[str, Any]) -> str:
@@ -301,6 +344,7 @@ def render_html(results: List[Dict[str, Any]],
         parts.append(_http_status_html(result))
         parts.append(_redirects_html(result))
         parts.append(_security_headers_html(result))
+        parts.append(_policy_html(result))
         parts.append(_browser_html(result))
         if not result.get("cookies"):
             parts.append('<div class="panel"><h3>No cookies</h3><p>No Set-Cookie headers were '
@@ -392,6 +436,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   .why {{ color: #9fb3cc; font-size: .83rem; }}
   .fix {{ color: #86efac; font-size: .83rem; }}
   .doclink {{ color: #7dd3fc; font-size: .78rem; white-space: nowrap; }}
+  .bd-note {{ display: inline-block; background: #1e293b; color: #93c5fd; border: 1px solid #3b82f6;
+             border-radius: 999px; font-size: .68rem; padding: .02rem .45rem; vertical-align: middle; }}
   ul.notes {{ margin: 0; padding-left: 1.2rem; }}
   ul.notes li {{ color: #9fb3cc; font-size: .83rem; margin: .3rem 0; }}
   pre {{ background: #0e1728; border-radius: 6px; padding: .6rem .8rem; overflow-x: auto; font-size: .8rem; }}

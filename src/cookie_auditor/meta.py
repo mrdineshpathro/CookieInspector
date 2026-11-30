@@ -1,6 +1,6 @@
 """Shared constants for Cookie Security Auditor."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 __tool_name__ = "Cookie Security Auditor"
 
 BANNER = """Cookie Security Auditor

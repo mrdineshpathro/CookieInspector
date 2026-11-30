@@ -105,11 +105,12 @@ def compare_browser_cookies(server_records: List[Dict[str, Any]],
 
 def run_browser_audit(target_url: str, timeout: float, max_redirects: int = 10,
                       extra_headers: Optional[Dict[str, str]] = None,
-                      cross_host: str = "warn-follow",
-                      audit_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                      cross_host: str = "block",
+                      audit_opts: Optional[Dict[str, Any]] = None,
+                      max_body_bytes: int = 0) -> Dict[str, Any]:
     """HTTP audit + optional browser comparison. Never raises."""
     result = audit_url(target_url, timeout, max_redirects, extra_headers,
-                       cross_host, audit_opts)
+                       cross_host, audit_opts, max_body_bytes)
 
     if "error" in result:
         result["browser"] = {"available": playwright_available(), "navigated": False,

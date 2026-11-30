@@ -6,6 +6,8 @@ import re
 import socket
 import ssl
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +18,30 @@ from .meta import DEFAULT_HEADERS
 from .parsing import parse_set_cookie
 from .redact import redact
 from .scoring import grade_for_score
+
+
+class RateLimiter:
+    """Simple thread-safe token limiter: at most ``rate_per_second`` operations start per second."""
+
+    def __init__(self, rate_per_second: float = 0.0) -> None:
+        self.interval = (1.0 / rate_per_second) if rate_per_second and rate_per_second > 0 else 0.0
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self.interval > 0.0
+
+    def wait(self) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next_allowed)
+            self._next_allowed = start + self.interval
+            delay = start - now
+        if delay > 0:
+            time.sleep(delay)
 
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
@@ -203,8 +229,9 @@ def build_headers(extra_headers: Optional[Dict[str, str]]) -> Dict[str, str]:
 
 def audit_url(target_url: str, timeout: float, max_redirects: int = 10,
               extra_headers: Optional[Dict[str, str]] = None,
-              cross_host: str = "warn-follow",
-              audit_opts: Optional[AuditOptions] = None) -> Dict[str, Any]:
+              cross_host: str = "block",
+              audit_opts: Optional[AuditOptions] = None,
+              max_body_bytes: int = 0) -> Dict[str, Any]:
     """Fetch *target_url* following its redirect chain; return the audit record.
 
     Never raises for expected failure modes; returns {"error": ...} instead.
@@ -233,12 +260,40 @@ def audit_url(target_url: str, timeout: float, max_redirects: int = 10,
     response_headers: Dict[str, str] = {}
     http_error = None
 
+    body_note = None
+
+    def _drain_body(response) -> None:
+        """Read at most max_body_bytes of the body and discard it; default: read nothing."""
+        nonlocal body_note
+        if max_body_bytes <= 0:
+            body_note = ("response body not downloaded (this auditor never reads bodies; "
+                         "pass --max-body-bytes N to drain up to N bytes)")
+            return
+        declared_raw = response.headers.get("Content-Length") if response.headers else None
+        declared = None
+        if declared_raw:
+            try:
+                declared = int(str(declared_raw).strip())
+            except ValueError:
+                declared = None
+        if declared is not None and declared > max_body_bytes:
+            body_note = "response body not read: declared Content-Length {} exceeds --max-body-bytes {}".format(declared, max_body_bytes)
+            return
+        try:
+            chunk = response.read(max_body_bytes + 1)
+        except Exception:
+            body_note = "response body could not be read (network error); headers were still audited"
+            return
+        if len(chunk) > max_body_bytes:
+            body_note = "response body truncated at {} byte(s) (--max-body-bytes); excess discarded".format(max_body_bytes)
+
     try:
         with opener.open(request, timeout=timeout) as response:
             final_url = response.geturl()
             final_status = response.status
             final_set_cookie = response.headers.get_all("Set-Cookie", []) or []
             response_headers = {k.lower(): v for k, v in response.headers.items()}
+            _drain_body(response)
     except urllib.error.HTTPError as exc:
         http_error = exc
         final_url = exc.geturl() or target_url
@@ -246,6 +301,7 @@ def audit_url(target_url: str, timeout: float, max_redirects: int = 10,
         if exc.headers is not None:
             final_set_cookie = exc.headers.get_all("Set-Cookie", []) or []
             response_headers = {k.lower(): v for k, v in exc.headers.items()}
+        _drain_body(exc)
     except urllib.error.URLError as exc:
         reason = exc.reason
         if isinstance(reason, socket.timeout):
@@ -308,6 +364,8 @@ def audit_url(target_url: str, timeout: float, max_redirects: int = 10,
             "overall_grade": grade_for_score(avg_score) if avg_score is not None else None,
         },
     }
+    if body_note:
+        result["body_note"] = body_note
     if recorder.stop_reason:
         result["note"] = recorder.stop_reason
     elif http_error is not None:
@@ -317,24 +375,31 @@ def audit_url(target_url: str, timeout: float, max_redirects: int = 10,
 
 def audit_one(raw_target: str, timeout: float, max_redirects: int = 10,
               extra_headers: Optional[Dict[str, str]] = None,
-              cross_host: str = "warn-follow",
-              audit_opts: Optional[AuditOptions] = None) -> Dict[str, Any]:
+              cross_host: str = "block",
+              audit_opts: Optional[AuditOptions] = None,
+              max_body_bytes: int = 0) -> Dict[str, Any]:
     url, error = normalize_target(raw_target)
     if error:
         return {"target": redact(str(raw_target)), "error": "invalid URL: {}".format(redact(error))}
-    return audit_url(url, timeout, max_redirects, extra_headers, cross_host, audit_opts)
+    return audit_url(url, timeout, max_redirects, extra_headers, cross_host, audit_opts, max_body_bytes)
 
 
 def run_audits(raw_targets: List[str], timeout: float, max_redirects: int, threads: int,
                extra_headers: Optional[Dict[str, str]] = None,
-               cross_host: str = "warn-follow",
-               audit_opts: Optional[AuditOptions] = None) -> List[Dict[str, Any]]:
+               cross_host: str = "block",
+               audit_opts: Optional[AuditOptions] = None,
+               rate_limit: float = 0.0,
+               max_body_bytes: int = 0) -> List[Dict[str, Any]]:
+    limiter = RateLimiter(rate_limit)
+
+    def work(raw: str) -> Dict[str, Any]:
+        limiter.wait()
+        return audit_one(raw, timeout, max_redirects, extra_headers, cross_host, audit_opts, max_body_bytes)
+
     if len(raw_targets) > 1:
         with ThreadPoolExecutor(max_workers=threads) as pool:
-            return list(pool.map(
-                lambda raw: audit_one(raw, timeout, max_redirects, extra_headers, cross_host, audit_opts),
-                raw_targets))
-    return [audit_one(raw_targets[0], timeout, max_redirects, extra_headers, cross_host, audit_opts)]
+            return list(pool.map(work, raw_targets))
+    return [work(raw_targets[0])]
 
 
 def aggregate_summary(results: List[Dict[str, Any]]) -> Dict[str, Any]:

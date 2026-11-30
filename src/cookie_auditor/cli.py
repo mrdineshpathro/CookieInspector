@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .browser import run_browser_audit
@@ -18,6 +19,7 @@ from .httpclient import (
     run_audits,
 )
 from .meta import BANNER, __tool_name__, __version__
+from .policy import PolicyError, evaluate_policy, example_policy_json, load_policy
 from .profiles import PROFILES, ConfigError, example_config, resolve_options
 from .redact import redact
 from .report import (
@@ -27,6 +29,7 @@ from .report import (
     render_html,
     render_text,
 )
+from .trend import compute_trend, load_trend_reports, render_trend_html, render_trend_json, render_trend_text
 
 LIMITATIONS_TEXT = """\
 What Cookie Security Auditor checks (from HTTP Set-Cookie headers only):
@@ -86,6 +89,13 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
 EXIT_FINDINGS = 3
+EXIT_POLICY = 4
+
+FAIL_ORDER = ["informational", "low", "medium", "high"]
+
+
+def levels_at_or_above(level: str) -> Tuple[str, ...]:
+    return tuple(FAIL_ORDER[FAIL_ORDER.index(level):])
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -97,7 +107,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     "followed and their Set-Cookie headers are audited too. "
                     "Cookie values are never shown, logged or stored. "
                     "For authorized testing only.",
-        epilog="examples:\n"
+        epilog="For authorized security testing only — audit systems you own or are\n"
+               "explicitly authorized to test. This tool never crawls or discovers URLs.\n\n"
+               "examples:\n"
                "  cookie-auditor https://example.com\n"
                "  cookie-auditor                     (interactive menu, when stdin is a terminal)\n"
                "  cookie-auditor -i                  (force interactive menu)\n"
@@ -105,18 +117,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
                "  cookie-auditor --browser-mode https://example.com   (needs Playwright)\n"
                "  cookie-auditor --json https://example.com > baseline.json\n"
                "  cookie-auditor --compare baseline.json https://example.com\n"
+               "  cookie-auditor --trend week1.json week2.json week3.json --output trend.html\n"
+               "  cookie-auditor --ci --fail-on-level medium https://staging.example.com\n"
+               "  cookie-auditor --policy policy.yaml https://example.com\n"
                "  cookie-auditor --config auditor.json https://example.com\n"
                "  cookie-auditor --example-config > auditor.json\n"
+               "  cookie-auditor --example-policy > policy.yaml\n"
                "  cookie-auditor --header 'Authorization: Bearer XXX' https://example.com\n"
-               "  cookie-auditor --file urls.txt --threads 16 --output report.html\n"
-               "  cookie-auditor --quiet --fail-on-findings https://example.com   (CI mode)\n"
-               "  cookie-auditor --same-host-only https://example.com           (never follow cross-host redirects)\n"
-               "  cookie-auditor --ask-redirects https://example.com             (ask before following cross-host redirects)\n"
+               "  cookie-auditor --file urls.txt --threads 16 --rate-limit 2 --output report.html\n"
+               "  cookie-auditor --ci --policy policy.yaml https://staging.example.com  (CI gate)\n"
+               "  cookie-auditor --allow-cross-host-redirects https://example.com  (follow, with warning)\n"
                "  cookie-auditor --no-color https://example.com                 (disable ANSI colour)\n\n"
-               "Exit codes: 0 = audit completed, 1 = audit failed (network/URL/output/baseline error),\n"
-               "2 = usage error, 3 = findings present (only with --fail-on-findings).\n\n"
+               "Exit codes: 0 = audit completed and gates passed,\n"
+               "1 = audit failed (network/URL/output/baseline error),\n"
+               "2 = usage error (bad flag, unreadable config/policy),\n"
+               "3 = findings at or above --fail-on-level threshold,\n"
+               "4 = policy violations (only with --policy, unless --no-fail-on-policy).\n\n"
                "Interactive mode is used when no URL/--file is given and stdin is a terminal,\n"
-               "or when -i/--interactive is passed.",
+               "or when -i/--interactive is passed. --ci never prompts and never enters the menu.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("url", nargs="?",
@@ -149,7 +167,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                              "compare the browser's cookies with the HTTP headers")
     parser.add_argument("--ask-redirects", action="store_true",
                         help="ask before following a cross-host redirect "
-                             "(default: warn then follow; --same-host-only refuses outright)")
+                             "(incompatible with --ci; default: refuse cross-host redirects)")
+    parser.add_argument("--allow-cross-host-redirects", action="store_true",
+                        help="follow cross-host redirects after printing a warning "
+                             "(the pre-v1.4 default; NOT recommended)")
     parser.add_argument("--compare", metavar="BASELINE.json",
                         help="compare this audit against a previously saved --json report; "
                              "highlights added/removed/improved/regressed cookies and findings")
@@ -163,16 +184,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="add/override a request header sent to the supplied URL "
                              "(repeatable). Example: --header 'Authorization: Bearer TOKEN'")
     parser.add_argument("--same-host-only", action="store_true",
-                        help="never follow a redirect that points to a different host; "
-                             "the 30x response itself is still audited")
+                        help="never follow a redirect to a different host; the 30x response "
+                             "itself is still audited (this is the default since v1.4.0)")
+    parser.add_argument("--ci", action="store_true",
+                        help="CI/CD mode: never prompts, never opens the menu, cross-host "
+                             "redirects refused, GitHub Actions annotations when GITHUB_ACTIONS "
+                             "is set, and findings at/above --fail-on-level fail the build")
+    parser.add_argument("--fail-on-level", choices=FAIL_ORDER, default=None,
+                        help="severity threshold that causes exit code 3: one of "
+                             "high, medium, low, informational. The threshold is inclusive, "
+                             "so 'low' fails on any scored finding. Default: 'low' with "
+                             "--ci/--fail-on-findings, otherwise gate disabled")
     parser.add_argument("--no-color", action="store_true",
                         help="disable ANSI colour output (also honours the NO_COLOR env var)")
     parser.add_argument("--quiet", action="store_true",
                         help="suppress the banner and per-cookie details; print one "
                              "compact line per URL plus an aggregate summary")
     parser.add_argument("--fail-on-findings", action="store_true",
-                        help="exit with code 3 when any cookie has an issue at a fail level "
-                             "(default fail levels: high, medium, low; configurable)")
+                        help="alias for --fail-on-level low (exit 3 on any scored finding)")
+    parser.add_argument("--policy", metavar="POLICY",
+                        help="policy-as-code file (.json, or .yaml/.yml with PyYAML). "
+                             "Violations are reported and cause exit code 4 unless "
+                             "--no-fail-on-policy is passed")
+    parser.add_argument("--no-fail-on-policy", action="store_true",
+                        help="report policy violations without failing (exit stays 0)")
+    parser.add_argument("--example-policy", action="store_true",
+                        help="print an example policy (JSON) to stdout and exit")
+    parser.add_argument("--rate-limit", type=float, default=0.0, metavar="REQ_PER_SEC",
+                        help="batch mode: maximum requests started per second across all "
+                             "workers (0 = unlimited, default: 0)")
+    parser.add_argument("--max-body-bytes", type=int, default=0, metavar="N",
+                        help="give up reading the response body after N bytes (default: 0 — "
+                             "bodies are never downloaded at all)")
+    parser.add_argument("--trend", nargs="+", metavar="REPORT.json",
+                        help="compare two or more saved --json reports over time; "
+                             "prints a trend summary. Use --output for an HTML dashboard "
+                             "or JSON summary")
     parser.add_argument("--version", action="version", version="{} {}".format(__tool_name__, __version__))
     return parser
 
@@ -219,9 +266,14 @@ def _render_compact(results: List[Dict[str, Any]]) -> str:
         status = "[OK]" if s["cookies_with_issues"] == 0 and s["warnings"] == 0 else "[ISSUES]"
         cross = len(r.get("cross_host_redirects", []))
         cross_note = " — {} cross-host redirect(s)!".format(cross) if cross else ""
-        lines.append("{} {} — HTTP {} — {} cookie(s), {} with issues, {} warning(s) — grade {}{}".format(
+        policy_note = ""
+        if r.get("policy"):
+            psum = r["policy"].get("summary", {})
+            policy_note = " — policy: {} violation(s), {} suppressed".format(
+                psum.get("total_violations", 0), psum.get("suppressed", 0))
+        lines.append("{} {} — HTTP {} — {} cookie(s), {} with issues, {} warning(s) — grade {}{}{}".format(
             status, redact(str(r["target"])), r.get("http_status"),
-            s["total_cookies"], s["cookies_with_issues"], s["warnings"], grade, cross_note))
+            s["total_cookies"], s["cookies_with_issues"], s["warnings"], grade, cross_note, policy_note))
     if len(results) > 1:
         agg = aggregate_summary(results)
         lines.append("Batch summary: {} URL(s) audited, {} failed — {} cookie(s), {} with issues, {} warning(s){}.".format(
@@ -326,11 +378,82 @@ def _effective_config_view(runtime: Dict[str, Any], audit_opts: Dict[str, Any],
     return view
 
 
+def _is_ci(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "ci", False)) or os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def _gh_annotate(level: str, message: str, file: str = "", line: int = 0) -> None:
+    """Emit a GitHub Actions workflow command (only when running in GHA)."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    props = []
+    if file:
+        props.append("file={}".format(file.replace(",", "%2C")))
+    if line:
+        props.append("line={}".format(line))
+    if props:
+        print("::{} {}::{}".format(level, ",".join(props), escaped), file=sys.stderr)
+    else:
+        print("::{}::{}".format(level, escaped), file=sys.stderr)
+
+
+def _emit_ci_annotations(results: List[Dict[str, Any]]) -> None:
+    """Print ::warning/::error annotations for findings in GitHub Actions."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    for r in results:
+        target = redact(str(r.get("target", "")))
+        if "error" in r:
+            _gh_annotate("error", "Audit failed for {}: {}".format(target, redact(str(r["error"]))))
+            continue
+        for ck in r.get("cookies", []):
+            name = redact(str(ck.get("name", "")))
+            for f in ck.get("findings", []):
+                if int(f.get("points", 0) or 0) <= 0:
+                    continue
+                level = f.get("level", "low")
+                gh_level = {"high": "error", "medium": "warning", "low": "warning",
+                            "informational": "notice"}.get(level, "warning")
+                _gh_annotate(gh_level, "[{}] {} ({}): {}".format(level.upper(), target, name, f.get("title", "")))
+
+
+def _fail_levels(args: argparse.Namespace, runtime: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
+    """Resolve the effective fail threshold, or None if the gate is disabled."""
+    if getattr(args, "fail_on_level", None):
+        return levels_at_or_above(args.fail_on_level)
+    if getattr(args, "fail_on_findings", False):
+        return tuple(runtime.get("fail_levels") or ("high", "medium", "low"))
+    if _is_ci(args):
+        return ("high", "medium", "low")
+    return None
+
+
+def _apply_policy(results: List[Dict[str, Any]], policy: Dict[str, Any],
+                  source: str) -> Dict[str, int]:
+    """Evaluate the policy against each successful result; attach the outcome."""
+    totals = {"violations": 0, "suppressed": 0, "expired": 0, "cookies_with_violations": 0}
+    for result in results:
+        if "error" in result:
+            continue
+        outcome = evaluate_policy(result.get("cookies", []), policy)
+        outcome["source"] = source
+        result["policy"] = outcome
+        totals["violations"] += outcome["summary"]["total_violations"]
+        totals["suppressed"] += outcome["summary"]["suppressed"]
+        totals["expired"] += outcome["summary"]["expired_exceptions"]
+        totals["cookies_with_violations"] += outcome["summary"]["cookies_with_violations"]
+    return totals
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     # Zero-audit modes first.
+    if args.example_policy:
+        print(example_policy_json())
+        return EXIT_OK
     if args.example_config:
         print(example_config())
         return EXIT_OK
@@ -345,6 +468,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(_effective_config_view(runtime, audit_opts, extra_headers), indent=2))
         return EXIT_OK
 
+    # Trend mode: compare saved reports, then exit.
+    if args.trend:
+        if args.url or args.file:
+            parser.error("--trend works on saved reports; do not pass a URL or --file with it")
+        if args.compare or args.policy:
+            parser.error("--trend cannot be combined with --compare or --policy")
+        try:
+            reports = load_trend_reports(args.trend)
+        except CompareError as exc:
+            parser.error(str(exc))
+        trend = compute_trend(reports)
+        if args.output:
+            ext = args.output.lower().rsplit(".", 1)[-1] if "." in args.output else ""
+            if ext == "html":
+                Path(args.output).write_text(render_trend_html(trend), encoding="utf-8")
+                fmt = "HTML"
+            elif ext == "json":
+                Path(args.output).write_text(render_trend_json(trend), encoding="utf-8")
+                fmt = "JSON"
+            else:
+                Path(args.output).write_text(render_trend_text(trend), encoding="utf-8")
+                fmt = "text"
+            print("Trend dashboard written to {} ({} format)".format(args.output, fmt), file=sys.stderr)
+        if args.json_output:
+            print(render_trend_json(trend))
+        elif args.quiet:
+            print("Trend: {} report(s), {} new, {} resolved, {} recurring.".format(
+                trend["report_count"], trend["summary"]["new"],
+                trend["summary"]["resolved"], trend["summary"]["recurring"]))
+        else:
+            print(render_trend_text(trend))
+        return EXIT_OK
+
     # Interactive mode: explicit -i, or no target and a terminal attached.
     if args.interactive:
         if args.url or args.file:
@@ -354,6 +510,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return interactive_menu()
 
     if not args.url and not args.file:
+        if _is_ci(args):
+            parser.error("--ci mode requires an explicit URL or --file FILE (no prompting)")
         if sys.stdin.isatty():
             return interactive_menu()
         parser.error("no URL given (and stdin is not a terminal). "
@@ -363,6 +521,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("provide exactly one of a URL argument or --file FILE")
     if args.compare and args.file:
         parser.error("--compare works on a single URL; it cannot be combined with --file")
+    if args.ci and args.ask_redirects:
+        parser.error("--ci cannot ask questions; use --same-host-only or "
+                     "--allow-cross-host-redirects instead of --ask-redirects")
+    if args.ci and args.interactive:
+        parser.error("--ci cannot open the interactive menu")
+    if args.rate_limit < 0:
+        parser.error("--rate-limit cannot be negative (0 = unlimited)")
+    if args.max_body_bytes < 0:
+        parser.error("--max-body-bytes cannot be negative (0 = do not read the body)")
+    if args.fail_on_level == "informational":
+        # fine — inclusive gate, everything fails
+        pass
 
     runtime, audit_opts = _resolve_runtime(args, parser)
 
@@ -373,8 +543,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     timeout = runtime["timeout"]
     max_redirects = runtime["max_redirects"]
     threads = runtime["threads"]
-    cross_host = "block" if (args.same_host_only or runtime.get("same_host_only")) else (
-        "ask" if args.ask_redirects else "warn-follow")
+    if args.allow_cross_host_redirects:
+        cross_host = "warn-follow"
+    elif args.ask_redirects:
+        cross_host = "ask"
+    else:
+        cross_host = "block"  # v1.4 default: redirects restricted to the supplied host
+
+    # Load the policy (fail fast on a bad policy, matching config behaviour).
+    policy = None
+    if args.policy:
+        try:
+            policy = load_policy(args.policy)
+        except PolicyError as exc:
+            parser.error(str(exc))
 
     use_color = _color_enabled(runtime, args)
     _print_banner(args)
@@ -402,14 +584,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             results = [{"target": redact(str(raw_targets[0])), "error": "invalid URL: {}".format(redact(error))}]
         else:
             results = [run_browser_audit(url, timeout, max_redirects, extra_headers,
-                                         cross_host, audit_opts)]
+                                         cross_host, audit_opts,
+                                         max_body_bytes=args.max_body_bytes)]
     else:
         results = run_audits(raw_targets, timeout, max_redirects, threads,
-                             extra_headers, cross_host, audit_opts)
+                             extra_headers, cross_host, audit_opts,
+                             rate_limit=args.rate_limit,
+                             max_body_bytes=args.max_body_bytes)
 
     _apply_header_visibility(results, audit_opts)
+
+    # Evaluate the policy before rendering so all report formats include it.
+    policy_totals = None
+    if policy is not None:
+        policy_totals = _apply_policy(results, policy, args.policy)
+
     batch = len(results) > 1
     hard_errors = [r for r in results if "error" in r]
+    _emit_ci_annotations(results)
 
     # Optional baseline comparison
     comparison = None
@@ -448,13 +640,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.quiet and comparison is not None:
         _print_comparison_quiet(comparison)
 
-    # Exit code
+    # Exit code  (0 ok · 1 audit failure · 2 usage · 3 findings ≥ threshold · 4 policy)
     if hard_errors:
         return EXIT_ERROR
-    if args.fail_on_findings and has_findings(results, tuple(runtime["fail_levels"])):
+    fail_levels = _fail_levels(args, runtime)
+    if fail_levels and has_findings(results, fail_levels):
         if not args.json_output:
-            print("Findings present -- exiting with code 3 (--fail-on-findings).", file=sys.stderr)
+            print("Findings at or above the {} threshold present -- exiting with code 3.".format(
+                "/".join(fail_levels)), file=sys.stderr)
         return EXIT_FINDINGS
+    if policy_totals and policy_totals["violations"] and not args.no_fail_on_policy:
+        if not args.json_output:
+            print("Policy violations: {} -- exiting with code 4 (--no-fail-on-policy to report only).".format(
+                policy_totals["violations"]), file=sys.stderr)
+        return EXIT_POLICY
     return EXIT_OK
 
 

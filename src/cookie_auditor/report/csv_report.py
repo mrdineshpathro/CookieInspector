@@ -26,14 +26,17 @@ def render_csv(results: List[Dict[str, Any]]) -> str:
         "path", "domain", "host_only", "session_cookie", "expires_date", "max_age",
         "partitioned", "prefix", "score", "grade",
         "issue_findings", "context_recommendations", "deductions",
-        "highest_level",
+        "highest_level", "policy_violations",
     ])
     for result in results:
         if "error" in result:
             writer.writerow([_cell(result.get("target", "")), "", "", "", "", "", "", "", "", "", "", "",
-                             "", "", "", "", "", "", "", "", "",
+                             "", "", "", "", "", "", "", "", "", "",
                              "ERROR: " + _cell(result["error"])])
             continue
+        policy_violations = {}
+        for v in (result.get("policy") or {}).get("violations", []):
+            policy_violations[v.get("cookie")] = policy_violations.get(v.get("cookie"), 0) + 1
         for ck in result["cookies"]:
             issues = [f["title"] for f in ck.get("findings", []) if f.get("severity") == "issue"]
             context = [f["title"] for f in ck.get("findings", [])
@@ -69,5 +72,6 @@ def render_csv(results: List[Dict[str, Any]]) -> str:
                 _cell("; ".join(context)),
                 _cell(deductions),
                 _cell(highest),
+                _cell(policy_violations.get(ck.get("name"), 0) if policy_violations else 0),
             ])
     return buffer.getvalue()

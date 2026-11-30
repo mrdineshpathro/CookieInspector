@@ -34,7 +34,8 @@ dependencies = []
 
 [project.optional-dependencies]
 browser = ["playwright>=1.30"]
-dev = ["pytest>=7.0", "ruff>=0.1"]
+policy = ["PyYAML>=6.0"]
+dev = ["pytest>=7.0", "ruff>=0.1", "PyYAML>=6.0"]
 
 [project.urls]
 Homepage = "https://github.com/mrdineshpathro/CookieInspector"

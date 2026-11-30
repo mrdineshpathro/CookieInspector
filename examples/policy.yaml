@@ -1,0 +1,45 @@
+# Cookie Security Auditor — example policy (policy-as-code)
+#
+# Audit cookies on YOUR OWN / explicitly authorized systems only:
+#   cookie-auditor --policy examples/policy.yaml https://staging.example.com
+#
+# Rules apply to every cookie whose name matches `match` (fnmatch globs).
+# `require` keys (all optional):
+#   secure: true|false                     httponly: true|false
+#   host_only: true|false                  partitioned: true|false
+#   samesite: [Lax, Strict]                max_age_seconds: 86400   (0 = session only)
+#   path: "/"                              prefix: "__Host-" | "__Secure-" | "none"
+#
+# Exceptions MUST carry an `expires` ISO date. Expired exceptions stop
+# suppressing and are reported instead — they never rot silently.
+version: 1
+description: Staging/CI gate — session cookies must be hardened.
+rules:
+  - name: session cookies must be hardened
+    match: ["session*", "*_session", "sess*"]
+    require:
+      secure: true
+      httponly: true
+      samesite: [Lax, Strict]
+      max_age_seconds: 86400
+    severity: high
+
+  - name: host prefix cookies must be host-only
+    match: ["__Host-*"]
+    require:
+      secure: true
+      prefix: "__Host-"
+      path: "/"
+      host_only: true
+    severity: high
+
+  - name: everything is Secure
+    require:
+      secure: true
+    severity: medium
+
+exceptions:
+  - cookie: prefs
+    rule: everything is Secure
+    reason: UI-preference experiment on HTTP staging; tracked in TICKET-1234
+    expires: 2026-12-31

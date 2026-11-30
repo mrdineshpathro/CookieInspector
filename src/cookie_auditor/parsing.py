@@ -63,7 +63,8 @@ def _parse_expires(raw: Any) -> Tuple[Optional[datetime], str]:
 
 
 def _new_finding(severity: str, level: str, title: str, detail: str, fix: str,
-                 points: int = 0, reference: str = REF_SET_COOKIE, evidence: str = "") -> Dict[str, Any]:
+                 points: int = 0, reference: str = REF_SET_COOKIE, evidence: str = "",
+                 browser_dependent: bool = False) -> Dict[str, Any]:
     return {
         "severity": severity,   # 'issue' (definite) | 'context' (context-dependent)
         "level": level,         # 'high' | 'medium' | 'low' | 'informational'
@@ -73,6 +74,9 @@ def _new_finding(severity: str, level: str, title: str, detail: str, fix: str,
         "points": points,
         "reference": reference,
         "evidence": evidence,
+        # True when enforcement/behaviour varies between browsers or versions —
+        # we report the standards position, not a guaranteed vulnerability.
+        "browser_dependent": browser_dependent,
     }
 
 
@@ -199,10 +203,13 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
     first = segments[0].strip()
 
     if "=" in first:
-        name = first.split("=", 1)[0].strip()
+        name_raw = first.split("=", 1)[0].strip()
+        has_name_value_pair = True
     else:
-        name = first.strip()
-    name = name if name else "(unnamed-cookie)"
+        name_raw = first.strip()
+        has_name_value_pair = False
+    empty_name = has_name_value_pair and not name_raw
+    name = name_raw if name_raw else "(unnamed-cookie)"
     # Everything after the '=' in `first` is the cookie value — discarded.
 
     host = ""
@@ -212,15 +219,21 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
         host = ""
 
     attrs: Dict[str, Any] = {}
+    attr_counts: Dict[str, int] = {}
     for raw in segments[1:]:
         item = raw.strip()
         if not item:
             continue
         if "=" in item:
             key, value = item.split("=", 1)
-            attrs[key.strip().lower()] = value.strip()
+            key = key.strip().lower()
+            attr_counts[key] = attr_counts.get(key, 0) + 1
+            attrs[key] = value.strip()
         else:
-            attrs[item.lower()] = True
+            key = item.lower()
+            attr_counts[key] = attr_counts.get(key, 0) + 1
+            attrs[key] = True
+    duplicate_attrs = sorted(k for k, n in attr_counts.items() if n > 1)
 
     secure = "secure" in attrs
     httponly = "httponly" in attrs
@@ -266,6 +279,51 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
     findings: List[Dict[str, Any]] = []
     add = findings.append
 
+    # --- structural problems (issue) ----------------------------------------
+    if _enabled(checks, "combined_cookies") and not has_name_value_pair:
+        add(_new_finding(
+            "issue", "medium", "Set-Cookie header has no 'name=value' pair",
+            "A Set-Cookie header must start with a cookie-name=value pair. Browsers ignore "
+            "headers that do not — the cookie is never stored.",
+            "Send 'name=value' as the first segment of the Set-Cookie header.",
+            15, REF_RFC6265, "header does not start with 'name=value'"))
+    if _enabled(checks, "combined_cookies") and empty_name:
+        add(_new_finding(
+            "issue", "medium", "Cookie name is empty",
+            "The header sets a value with no cookie-name. Browser handling of empty-name "
+            "cookies varies and most client code cannot read them back reliably.",
+            "Give the cookie an explicit name: 'name=value; ...'.",
+            15, REF_RFC6265, "empty cookie name"))
+    if _enabled(checks, "combined_cookies") and duplicate_attrs:
+        add(_new_finding(
+            "issue", "low", "Duplicate attribute(s): {}".format(", ".join("'{}'".format(a) for a in duplicate_attrs)),
+            "The same attribute appears more than once. Browsers resolve repeated attributes "
+            "inconsistently, so the cookie may not behave as the server expects.",
+            "Send each attribute at most once per Set-Cookie header.",
+            5, REF_RFC6265,
+            "duplicated: {}".format(", ".join(duplicate_attrs)),
+            browser_dependent=True))
+
+    both_lifetimes = expires_present and expires_state == "ok" and max_age is not None
+    if _enabled(checks, "lifetime") and both_lifetimes:
+        add(_new_finding(
+            "context", "informational",
+            "Both Max-Age and Expires are set — Max-Age wins",
+            "RFC 6265 (§5.3) makes Max-Age take precedence when both attributes are present; "
+            "conforming browsers ignore the Expires date. The two values may also contradict "
+            "each other silently.",
+            "Set only Max-Age (preferred) or only Expires, with a consistent lifetime.",
+            0, REF_RFC6265,
+            "Max-Age={}; Expires={}".format(max_age, expires_date),
+            browser_dependent=True))
+    if _enabled(checks, "path_scope") and path == "":
+        add(_new_finding(
+            "context", "low", "Path attribute is empty",
+            "An empty Path= value is not a valid path; browsers commonly treat it as absent, "
+            "which changes where the cookie is sent.",
+            "Set an explicit Path, e.g. Path=/.",
+            5, REF_RFC6265, "Path= (empty)"))
+
     # --- definite problems (issue) -----------------------------------------
     if _enabled(checks, "samesite") and samesite == "None" and not secure:
         add(_new_finding(
@@ -273,20 +331,23 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
             "Browsers reject (or ignore) SameSite=None cookies that are not also Secure, "
             "and the cookie would be sent cross-site over plain HTTP.",
             "Add the Secure attribute, or switch SameSite to Lax/Strict.",
-            20, REF_SAMESITE, "SameSite=None; Secure absent"))
+            20, REF_SAMESITE, "SameSite=None; Secure absent",
+            browser_dependent=True))
     if _enabled(checks, "samesite") and samesite == "invalid":
         add(_new_finding(
             "issue", "medium", "Invalid SameSite value ({})".format(samesite_detail or "unknown"),
             "Browsers do not recognise the value and treat the cookie as having no SameSite policy, "
             "leaving it unprotected from cross-site requests.",
             "Set SameSite to exactly one of: Strict, Lax or None (case-insensitive).",
-            15, REF_SAMESITE, "SameSite={}".format(samesite_detail or "unknown")))
+            15, REF_SAMESITE, "SameSite={}".format(samesite_detail or "unknown"),
+            browser_dependent=True))
     if _enabled(checks, "partitioned") and partitioned and not secure:
         add(_new_finding(
             "issue", "medium", "Partitioned (CHIPS) cookie without Secure",
             "Partitioned cookies must also set Secure; browsers ignore Partitioned otherwise.",
             "Add Secure alongside Partitioned.",
-            10, REF_CHIPS, "Partitioned; Secure absent"))
+            10, REF_CHIPS, "Partitioned; Secure absent",
+            browser_dependent=True))
     if _enabled(checks, "lifetime") and max_age_state == "invalid":
         add(_new_finding(
             "issue", "medium", "Max-Age is not a valid integer",
@@ -324,27 +385,27 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
                 "issue", "high", "__Host- prefix requires Secure",
                 "Browsers REJECT __Host- cookies that lack Secure, so this cookie is never stored.",
                 "Add Secure to this cookie (and serve it over HTTPS).",
-                10, REF_PREFIXES, "__Host- cookie without Secure"))
+                10, REF_PREFIXES, "__Host- cookie without Secure", browser_dependent=True))
         if path != "/":
             add(_new_finding(
                 "issue", "high", "__Host- prefix requires Path=/",
                 "Browsers REJECT __Host- cookies whose Path is not / (got: {}).".format(
                     path if path else "no Path attribute"),
                 "Set Path=/ on __Host- cookies.",
-                10, REF_PREFIXES, "__Host- cookie with Path={}".format(path)))
+                10, REF_PREFIXES, "__Host- cookie with Path={}".format(path), browser_dependent=True))
         if domain:
             add(_new_finding(
                 "issue", "high", "__Host- prefix forbids Domain",
                 "Browsers REJECT __Host- cookies that set Domain; they are meant to be host-only.",
                 "Remove the Domain attribute from this cookie.",
-                10, REF_PREFIXES, "__Host- cookie with Domain={}".format(domain)))
+                10, REF_PREFIXES, "__Host- cookie with Domain={}".format(domain), browser_dependent=True))
     elif _enabled(checks, "prefixes") and prefix == "__Secure-":
         if not secure:
             add(_new_finding(
                 "issue", "high", "__Secure- prefix requires Secure",
                 "Browsers REJECT __Secure- cookies that lack Secure.",
                 "Add Secure to this cookie (and serve it over HTTPS).",
-                10, REF_PREFIXES, "__Secure- cookie without Secure"))
+                10, REF_PREFIXES, "__Secure- cookie without Secure", browser_dependent=True))
 
     # Non-compliant combined Set-Cookie headers (never auto-split: Expires contains commas)
     if _enabled(checks, "combined_cookies"):
@@ -354,7 +415,8 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
                 "This Set-Cookie contains a comma-separated list that looks like 'name=value'. "
                 "RFC 6265 forbids combining cookies in one header; some browsers drop them all.",
                 "Send one Set-Cookie header per cookie from the server.",
-                5, REF_RFC6265, "comma-separated list inside one header"))
+                5, REF_RFC6265, "comma-separated list inside one header",
+                browser_dependent=True))
 
     # --- context-dependent recommendations (context) ------------------------
     if _enabled(checks, "secure") and not secure:
@@ -376,7 +438,7 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
             "Modern browsers default to Lax, but older browsers and some embedded flows do not, "
             "so CSRF protection is left to chance.",
             "Add SameSite=Lax (or Strict for high-value cookies).",
-            15, REF_CSRF, "SameSite absent"))
+            15, REF_CSRF, "SameSite absent", browser_dependent=True))
 
     # Lifetime analysis
     if _enabled(checks, "lifetime"):
@@ -386,7 +448,7 @@ def _parse_set_cookie_inner(header: str, source_url: str, source_status: Optiona
                 "The cookie vanishes when the browser closes. Good hygiene for auth cookies; "
                 "users re-login after a restart.",
                 "Keep as-is for auth cookies; otherwise set an explicit Max-Age.",
-                0, REF_OWASP_SESSION, "session cookie"))
+                0, REF_OWASP_SESSION, "session cookie", browser_dependent=True))
         else:
             now = datetime.now(timezone.utc)
             lifetime_seconds = None

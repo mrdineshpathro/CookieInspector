@@ -42,6 +42,24 @@ Support: https://buymeacoffee.com/mrdineshpathro
   custom request headers such as `Authorization`
 - Offline unit + integration test suite (`python3 -m unittest discover -s tests`)
 
+**CI/CD & automation (v1.4.0)**
+- **`--ci`** — never prompts, never opens the menu, refuses cross-host
+  redirects by default, emits GitHub Actions `::error/::warning/::notice`
+  annotations for every scored finding when `GITHUB_ACTIONS=true`, and fails
+  the build (exit code `3`) on findings at or above `--fail-on-level`
+- **`--fail-on-level {high,medium,low,informational}`** — inclusive severity
+  threshold for the exit-3 gate (`--fail-on-findings` = `--fail-on-level low`)
+- **Policy-as-code** (`--policy`) — reusable JSON/YAML policy enforcing your
+  own cookie rules with **documented, expiring exceptions**; violations exit
+  with code `4`
+- **Trend reports** (`--trend`) — compare 2+ saved reports over time; renders
+  a self-contained HTML dashboard with new/resolved/recurring findings
+- **Batch mode** gains **`--rate-limit N`** (max requests started per second,
+  applies across all workers) and **`--max-body-bytes N`** (cap on response
+  body draining; default `0` = bodies are never downloaded)
+- **Exit code `4`** — policy violations (distinct from findings, so pipelines
+  can tell "bad cookie posture" from "policy regression")
+
 **Audit depth**
 - Inspects **every** `Set-Cookie` header, including headers on **redirect
   (30x)** and **error (4xx/5xx)** responses
@@ -195,13 +213,22 @@ python3 cookie_auditor.py https://example.com
 | `--show-config` | Print the *effective* configuration (secrets never shown) and exit |
 | `--browser-mode` | Also load the page in headless Chromium and compare browser vs HTTP view |
 | `--compare BASELINE.json` | Diff this audit against a saved `--json` report |
-| `--ask-redirects` | Ask before following a cross-host redirect (default: warn then follow) |
-| `--same-host-only` | Never follow a redirect to a different host; audit the 30x response only |
+| `--ask-redirects` | Ask before following a cross-host redirect (not with `--ci`) |
+| `--allow-cross-host-redirects` | Follow cross-host redirects after a warning (the pre-v1.4 default; not recommended) |
+| `--same-host-only` | Never follow a cross-host redirect; audit the 30x response only (**this is the default since v1.4.0**) |
+| `--ci` | CI mode: no prompts, no menu; cross-host redirects refused; GitHub Actions annotations; exit 3 on findings ≥ `--fail-on-level` (default `low`) |
+| `--fail-on-level LEVEL` | Exit `3` when a finding at LEVEL or above is present (default: `low` with `--ci`/`--fail-on-findings`) |
+| `--policy FILE` | Evaluate a policy-as-code file (`.json`, or `.yaml`/`.yml` with PyYAML); violations exit `4` |
+| `--no-fail-on-policy` | Report policy violations without failing the build |
+| `--example-policy` | Print an example policy (JSON) and exit |
+| `--rate-limit N` | Batch: max requests started per second across all workers (default: unlimited) |
+| `--max-body-bytes N` | Stop draining the response body after N bytes (default `0`: bodies are never read) |
+| `--trend REPORT...` | Compare 2+ saved `--json` reports; prints a trend summary (use `--output trend.html` for the dashboard) |
 | `--json` | Emit the report as JSON (banner goes to stderr) |
 | `--output PATH` | Also write the report to `PATH` (`.html`, `.csv`, `.json`, else plain text) |
 | `--header 'Name: VALUE'` | Add/override a request header (repeatable; **values never printed**) |
 | `--quiet` | Suppress banner and per-cookie details (one line per URL) |
-| `--fail-on-findings` | Exit code `3` if any cookie has a finding at a fail level |
+| `--fail-on-findings` | Alias for `--fail-on-level low` (exit `3` on any scored finding) |
 | `--no-color` | Disable ANSI colour (also honours `NO_COLOR`) |
 | `--version` | Print version and exit |
 
@@ -250,13 +277,28 @@ cookie-auditor --file urls.txt --threads 16 --output batch-report.html
 # One-line-per-URL summary
 cookie-auditor --quiet https://example.com
 
-# CI gate: exit 3 if any cookie is misconfigured
-cookie-auditor --quiet --fail-on-findings https://example.com
+# CI gate: exit 3 if any cookie is misconfigured (findings ≥ low)
+cookie-auditor --ci https://staging.example.com
 
-# Never follow redirects to another host
+# CI gate on pull requests, medium threshold only
+cookie-auditor --ci --fail-on-level medium https://staging.example.com
+
+# CI gate with a policy-as-code file (exit 4 on violation)
+cookie-auditor --ci --policy .github/cookie-policy.yaml https://staging.example.com
+
+# Policy in warn-only mode (report, never fail)
+cookie-auditor --policy cookie-policy.json --no-fail-on-policy https://example.com
+
+# Batch with a shared rate limit, writing an HTML report
+cookie-auditor --file in-scope-urls.txt --threads 16 --rate-limit 2 --output batch.html
+
+# Trend over time (HTML dashboard)
+cookie-auditor --trend week1.json week2.json week3.json --output trend.html
+
+# Never follow redirects to another host (this is the default since v1.4.0)
 cookie-auditor --same-host-only https://example.com
 
-# Ask first (default: warn then follow)
+# Ask first (interactive only)
 cookie-auditor --ask-redirects https://example.com
 
 # No colour for logs
@@ -267,10 +309,142 @@ cookie-auditor --no-color https://example.com | tee audit.log
 
 | Code | Meaning |
 |---|---|
-| `0` | Audit completed successfully |
+| `0` | Audit completed; all gates passed |
 | `1` | Audit failed (invalid URL, network error, output error, unreadable baseline) |
-| `2` | Usage error (bad flag, unreadable config file, bad header syntax) |
-| `3` | Findings present — only with `--fail-on-findings` |
+| `2` | Usage error (bad flag, unreadable/invalid config or policy file, bad header syntax) |
+| `3` | Findings at or above `--fail-on-level` are present |
+| `4` | Policy violations (only with `--policy`; suppress the gate with `--no-fail-on-policy`) |
+
+**Gate semantics.** `--fail-on-level` is *inclusive*:
+`informational` fails on any scored finding; `low` (the default for
+`--ci`/`--fail-on-findings`) fails on any non-informational finding;
+`medium` and `high` only fail on those severities or worse. Exit codes `3` and
+`4` are distinct so your pipeline can react differently to "cookie hygiene"
+versus "policy regression". Templates for GitHub Actions are in
+[`examples/ci-workflow.yml`](examples/ci-workflow.yml); a ready-to-adapt policy
+is in [`examples/policy.yaml`](examples/policy.yaml).
+
+## CI/CD mode (`--ci`)
+
+`--ci` is designed for build pipelines on **your own staging environments**:
+
+- never prompts, never opens the interactive menu — if no URL/`--file` is
+  given it exits with code `2`
+- cross-host redirects are **refused** (the 30x response is audited; add
+  `--allow-cross-host-redirects` if you genuinely need to follow one)
+- when `GITHUB_ACTIONS=true`, every scored finding is also printed as a
+  workflow command (`::error` for high, `::warning` for medium/low,
+  `::notice` for informational) so findings annotate the run page
+- the findings gate is always armed with the `--fail-on-level` threshold
+  (default `low`) — a plain `--ci` fails on any scored finding
+- policy violations fail with code `4` (unless `--no-fail-on-policy`)
+
+GitHub Actions example: [`examples/ci-workflow.yml`](examples/ci-workflow.yml).
+
+## Policy-as-code (`--policy`)
+
+A policy is a small JSON or YAML file that codifies **your** cookie rules —
+checked on every run, in every environment, without tribal knowledge.
+
+```bash
+python3 -c "from cookie_auditor.policy import example_policy_json; print(example_policy_json())" > policy.json
+cookie-auditor --policy policy.json https://staging.example.com
+# or YAML (needs PyYAML: pip install 'cookie-security-auditor[policy]')
+cookie-auditor --policy examples/policy.yaml https://staging.example.com
+```
+
+```yaml
+version: 1
+description: Staging/CI gate — session cookies must be hardened.
+rules:
+  - name: session cookies must be hardened
+    match: ["session*", "*_session", "sess*"]   # fnmatch globs; omit to match every cookie
+    require:
+      secure: true
+      httponly: true
+      samesite: [Lax, Strict]
+      max_age_seconds: 86400    # 0 = session-only cookies
+    severity: high
+exceptions:
+  - cookie: prefs
+    rule: session cookies must be hardened
+    reason: Tracked in TICKET-1234; removal planned for the auth rewrite
+    expires: 2026-12-31        # ISO date, REQUIRED — see below
+```
+
+**Rules** match cookie names (`match`, fnmatch) and require any of:
+`secure`, `httponly`, `host_only`, `partitioned` (`true`/`false`),
+`samesite` (list of allowed values), `max_age_seconds` (integer, `0` = session
+only), `path` (exact string), `prefix` (`__Host-` / `__Secure-`). A cookie
+passes a requirement on its raw attributes — the policy engine never runs
+findings or heuristics, so a policy failure means "the attribute is simply
+not there", not "scoring thinks something is risky".
+
+**Exceptions are documented and expire.** Every exception requires `cookie`,
+`rule`, `reason` and an ISO `expires` date. A **valid** exception suppresses the
+violation and reports it as suppressed in the output; an **expired** exception
+no longer suppresses — the violation is reported and the exception is listed
+under "expired exceptions — re-review required". An exception can never rot
+into permanent silent debt.
+
+**Validation is strict.** `version` must be `1`; unknown top-level keys,
+duplicate rule names, unknown requirement keys, unknown exception rules and
+missing `reason`/`expires` are hard errors (exit code `2`) with precise
+messages — a typo in a policy never silently weakens a gate.
+
+Policy results appear in every report format: the text report prints a
+Policy-as-code section, the HTML report an annotated panel, the CSV export a
+`policy_violations` column, the JSON report a `policy` object, and
+`--quiet` lines gain `policy: N violation(s), M suppressed`.
+
+## Trend reports (`--trend`)
+
+Compare two or more saved `--json` reports (e.g. weekly snapshots) and get a
+trend summary: score over time, per-cookie inventory changes, and findings
+classified as **new** (in the latest report only), **resolved** (gone since
+an earlier report) and **recurring** (still present).
+
+```bash
+cookie-auditor --json https://example.com > week1.json   # before the fix
+cookie-auditor --json https://example.com > week2.json   # after  the fix
+cookie-auditor --trend week1.json week2.json             # terminal summary
+cookie-auditor --trend week1.json week2.json week3.json --output trend.html   # dashboard
+cookie-auditor --trend week1.json week2.json --json      # machine-readable JSON
+```
+
+The HTML dashboard is self-contained (all CSS inlined) and contains only
+sanitized data — no cookie values — so it is safe to share or archive.
+
+## Rate limiting & body caps (batch mode)
+
+Batch audits of in-scope URLs are intentionally polite:
+
+- **`--rate-limit N`** — at most `N` requests are *started* per second across
+  all workers (a token-interval limiter; deterministic under concurrency).
+  Default `0` = unlimited. Recommended for big in-scope lists:
+  `cookie-auditor --file in-scope.txt --threads 16 --rate-limit 2`
+- **`--max-body-bytes N`** — cap on how much of a response body is drained
+  before the socket is released. Default `0`: **bodies are never downloaded**
+  (the auditor works off headers alone). If you set a cap, an over-long body
+  is truncated and the report says so via `body_note`; a declared
+  `Content-Length` over the cap is skipped wholesale.
+
+No crawling, no discovery: requests go only to the URLs you supply (plus
+their redirect chains), and redirects are refused across hosts by default.
+
+## Findings that depend on the browser
+
+Some Set-Cookie rules are **browser-dependent** — conforming browsers differ
+in how they handle edge cases (invalid `SameSite`, empty attribute segments,
+repeated attributes, `Partitioned` without `Secure`, combined `Set-Cookie`
+headers, Max-Age vs Expires precedence, prefix enforcement, …). Those
+findings are flagged in reports with a `browser_dependent` marker ("varies by
+browser/version") and are **never presented as guaranteed vulnerabilities**:
+the finding explains the discrepancy, names the spec that governs (or note
+its absence), and tells you the safe configuration rather than "your app is
+broken". Where a finding depends on application context (e.g. "this cookie
+looks like a session but never expires") the `standard` profile reports it as
+an FYI and the `strict` profile promotes it to a failure.
 
 ## Profiles
 
@@ -359,6 +533,13 @@ cookies.
 
 ## Severity levels
 
+Findings may carry a `browser_dependent` marker (rendered as
+"browser-dependent — varies by browser/version" in the text and HTML
+reports). It means the underlying behaviour is defined-or-varies by the
+browser, not necessarily exploitable in yours; the fix guidance still holds.
+
+
+
 Every finding carries one of four levels (used for reports and `--fail-on-findings`):
 
 | Level | Meaning | Typical findings |
@@ -369,6 +550,14 @@ Every finding carries one of four levels (used for reports and `--fail-on-findin
 | **Informational** | Context worth knowing; no score impact | Session cookie; `Path=/` breadth; past `Expires` |
 
 ## Reports & exporting
+
+All formats are sanitized (no cookie values, no header values, no query
+credentials) and — where applicable — include the optional `policy` object
+with violations, suppressed exceptions (with expiry) and expired exceptions,
+and a `body_note` when/if a response body was touched. HTML reports embed all
+CSS (self-contained). Trend dashboards (`--trend … --output trend.html`) use
+the same sanitized data model.
+
 
 `--output PATH` infers the format from the extension:
 
@@ -451,9 +640,11 @@ design. Browser mode makes that distinction visible per cookie.
 If a redirect points at a **different host**, the auditor flags it *before*
 following it:
 
-- **default (`warn-follow`)** — prints a warning, then follows the hop (it is
-  part of the redirect chain of the URL you supplied) and marks the report
-  with `cross_host_redirects`;
+- **default (`block`, since v1.4.0)** — the hop is **not** followed; the 30x
+  response is audited and the report notes the refused hop. Use
+  **`--allow-cross-host-redirects`** to restore the old behaviour (prints a
+  warning, then follows the hop and marks the report with
+  `cross_host_redirects`) — not recommended for automated runs;
 - **`--ask-redirects`** — prompts `[y/N]`; on any answer other than yes the
   hop is **not** followed and only the 30x response is audited;
 - **`--same-host-only`** — refuses to follow any cross-host hop and audits the
@@ -522,13 +713,16 @@ Endpoints: `/good`, `/weak`, `/mixed`, `/none`, `/prefix`, `/scope`,
 python3 -m unittest discover -s tests -v
 ```
 
-The suite covers: parsing and scoring, malformed headers, combined cookies,
-prefix rules, lifetimes/expiry, cross-host redirect detection and consent,
-config validation, baseline comparison, browser-cookie comparison logic,
-renderer leak checks (no values in JSON/CSV/HTML/text), redaction, exit
-codes, and a live **mock HTTP server** for end-to-end audits. CI runs the
-suite on Python 3.8–3.12 plus a `ruff` lint pass
-(`.github/workflows/tests.yml`).
+The suite covers: parsing and scoring, malformed/structural headers,
+combined cookies, prefix rules, lifetimes/expiry, cross-host redirect
+detection and consent, config validation, baseline comparison, policy-as-code
+(validation errors, exception expiry, suppression), trend computation and
+rendering (including HTML escaping of cookie names), the rate limiter,
+body-byte caps, `--ci` exit codes and GitHub Actions annotations,
+browser-cookie comparison logic, renderer leak checks (no values in
+JSON/CSV/HTML/text), redaction, and a live **mock HTTP server** for
+end-to-end audits. CI runs the suite on Python 3.8–3.12 plus a `ruff` lint
+pass (`.github/workflows/tests.yml`).
 
 ## Project structure
 
@@ -544,6 +738,8 @@ src/cookie_auditor/
     browser.py               # optional Playwright audit + browser-vs-headers comparison
     profiles.py              # basic/standard/strict profiles + JSON config validation
     compare.py               # saved-baseline comparison
+    policy.py                # policy-as-code engine (load/validate/evaluate, expiring exceptions)
+    trend.py                 # trend dashboards over saved JSON reports
     cli.py                   # argparse CLI, interactive menu, entry point
     report/
         text_report.py       # ANSI text report
@@ -552,6 +748,7 @@ src/cookie_auditor/
         html_report.py       # standalone HTML report
 tests/                       # unittest suite (unit + integration, local mock servers)
 examples/demo_server.py      # offline demo server (intentionally good/bad cookies)
+examples/policy.yaml         # example policy-as-code (edit for your app)
 examples/ci-workflow.yml     # example CI gate for your own pipelines
 .github/workflows/tests.yml  # this repo's CI (tests + lint)
 pyproject.toml               # packaging (pip install ., `cookie-auditor` script)
@@ -560,9 +757,11 @@ requirements.txt             # intentionally stdlib-only
 
 ## Dependencies
 
-Runtime: **none** (Python 3.8+ standard library only). Optional:
-`playwright` for `--browser-mode`. Development: `pytest` or `unittest`
-(tests use `unittest`), `ruff` for linting.
+Runtime: **none** (Python 3.8+ standard library only). Optional extras:
+`playwright` for `--browser-mode`; `PyYAML` (`pip install
+'cookie-security-auditor[policy]'`) for YAML policy files (JSON policies work
+with zero dependencies). Development: `pytest` or `unittest`, `ruff` for
+linting.
 
 ## License
 
