@@ -35,7 +35,7 @@ class DemoHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             self._send(
-                "Demo index. Try /good, /weak, /mixed, /none, /redirects\n",
+                "Demo index. Try /good, /weak, /mixed, /none, /redirects, /prefix, /scope, /combined\n",
                 [
                     "welcome=1; Path=/; Secure; HttpOnly; SameSite=Lax",
                 ],
@@ -67,6 +67,40 @@ class DemoHandler(BaseHTTPRequestHandler):
                     "none_no_secure=supersecretvalue9; Path=/; SameSite=None",
                 ],
             )
+        elif self.path == "/prefix":
+            self._send(
+                "Prefix-rule demos.\n",
+                [
+                    "__Host-good=supersecretvalue20; Secure; Path=/; HttpOnly; SameSite=Strict",
+                    "__Host-bad=supersecretvalue21; Path=/admin; Domain=127.0.0.1",
+                    "__Secure-weak=supersecretvalue22; Path=/",
+                    "plain=supersecretvalue23; Secure; HttpOnly; SameSite=Lax",
+                ],
+            )
+        elif self.path == "/scope":
+            self._send(
+                "Scope/lifetime/validity demos.\n",
+                [
+                    "domain_not_covering=supersecretvalue24; Domain=example.com; Secure; HttpOnly",
+                    "domain_single_label=supersecretvalue25; Domain=com; Secure; HttpOnly",
+                    "domain_parent=supersecretvalue26; Domain=127.0.0.1; Secure; HttpOnly; SameSite=Lax",
+                    "maxage_long=supersecretvalue27; Max-Age=630720000; Secure; HttpOnly; SameSite=Lax",
+                    "maxage_bad=supersecretvalue28; Max-Age=tomorrow; Secure; HttpOnly; SameSite=Lax",
+                    "expires_bad=supersecretvalue29; Expires=not-a-date; Secure; HttpOnly; SameSite=Lax",
+                    "expires_ok=supersecretvalue30; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Secure; HttpOnly; SameSite=Lax",
+                ],
+            )
+        elif self.path == "/combined":
+            # Non-compliant server: two cookies squashed into one header
+            # (Expires contains a comma inside the date — must not be split)
+            body = b"combined-cookies demo\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", "first=supersecretvalue31; Path=/; Secure, second=supersecretvalue32; Path=/; Secure")
+            self.send_header("Set-Cookie", "dated=supersecretvalue33; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Secure; HttpOnly")
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/none":
             self._send("This response sets no cookies at all.\n", [])
         elif self.path == "/redirects":

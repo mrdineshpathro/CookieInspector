@@ -1,0 +1,34 @@
+# Example: run Cookie Security Auditor as a CI gate on a staging site.
+# Copy to .github/workflows/cookie-audit.yml in YOUR OWN repository,
+# point it at a URL you are authorized to audit, and it fails the build
+# (exit code 3) when any cookie is misconfigured.
+name: cookie-audit
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1' # every Monday 06:00 UTC
+
+jobs:
+  cookie-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit staging cookies
+        env:
+          # Optional: a token scoped ONLY to the audit account is fine to use here.
+          STAGING_AUDIT_TOKEN: ${{ secrets.STAGING_AUDIT_TOKEN }}
+        run: |
+          python3 cookie_auditor.py --quiet --fail-on-findings \
+            --header "Authorization: Bearer $STAGING_AUDIT_TOKEN" \
+            --output cookie-report.html \
+            https://staging.example.com/
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cookie-report
+          path: cookie-report.html
