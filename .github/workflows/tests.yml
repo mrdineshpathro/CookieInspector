@@ -1,0 +1,53 @@
+name: tests
+
+on:
+  push:
+    branches: [main, arena/**]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: unit tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-22.04  # ubuntu-latest (26.04) removed Python 3.8/3.9 from the setup-python manifest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package (editable)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[policy]"
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Console script smoke test
+        run: |
+          cookie-auditor --version
+          cookie-auditor --example-config > /dev/null
+          cookie-auditor --show-config > /dev/null
+          cookie-auditor --example-policy > /dev/null
+
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-22.04  # ubuntu-latest (26.04) removed Python 3.8/3.9 from the setup-python manifest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: pip install ruff
+      - name: Ruff check
+        run: ruff check cookie_auditor.py src tests examples
+      - name: Ruff format check (informational)
+        continue-on-error: true
+        run: ruff format --check cookie_auditor.py src tests examples
